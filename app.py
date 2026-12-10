@@ -25,7 +25,7 @@ from invoice_price_checker.suppliers import detect_supplier_from_text, get_parse
 from invoice_price_checker.text import extract_pdf_text
 
 
-APP_VERSION = "2026-05-20-1"
+APP_VERSION = "2026-12-10-2"
 SUPPLIER_UNIT_HIGHLIGHT_COLUMNS = {
     "Fact_PU_Net_GZ",
     "Fact_PU_unitaire",
