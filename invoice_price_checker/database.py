@@ -13,7 +13,6 @@ REQUIRED_COLUMNS = {
     "description",
     "supplier_code",
     "supplier_article_code",
-    "current_price",
 }
 
 COLUMN_ALIASES = {
@@ -34,6 +33,8 @@ COLUMN_ALIASES = {
     "fournisseurs/référence_fournisseur": "supplier_article_code",
     "fournisseurs/reference_fournisseur": "supplier_article_code",
     "fournisseurs/prix": "current_price",
+    "fournisseurs/unité_de_mesure/nom_affiché": "supplier_unit_name",
+    "fournisseurs/unite_de_mesure/nom_affiche": "supplier_unit_name",
     "fournisseurs/unité_de_mesure/ratio": "supplier_unit_ratio",
     "fournisseurs/unite_de_mesure/ratio": "supplier_unit_ratio",
     "taxes_à_la_vente/montant": "tax_rate",
@@ -42,8 +43,8 @@ COLUMN_ALIASES = {
     "catégorie_de_marge/markup": "margin_markup",
     "categorie_de_marge/nom": "margin_category",
     "categorie_de_marge/markup": "margin_markup",
-    "coût": "current_price",
-    "cout": "current_price",
+    "coût": "standard_cost",
+    "cout": "standard_cost",
     "prix": "current_price",
     "prix_actuel": "current_price",
     "prix_achat": "current_price",
@@ -86,14 +87,19 @@ def normalize_product_database(df: pd.DataFrame) -> pd.DataFrame:
         "description",
         "currency",
         "margin_category",
+        "supplier_unit_name",
     ]:
         if column in df:
             df[column] = df[column].fillna("").astype(str).str.strip()
     for column in ["supplier_code", "supplier_article_code"]:
         if column in df:
             df[column] = df[column].map(_clean_identifier)
-    if "current_price" in df:
-        df["current_price"] = pd.to_numeric(df["current_price"], errors="coerce")
+    if "current_price" not in df:
+        df["current_price"] = pd.NA
+    df["current_price"] = pd.to_numeric(df["current_price"], errors="coerce")
+    if "standard_cost" not in df:
+        df["standard_cost"] = pd.NA
+    df["standard_cost"] = pd.to_numeric(df["standard_cost"], errors="coerce")
     if "tax_rate" in df:
         df["tax_rate"] = pd.to_numeric(df["tax_rate"], errors="coerce").fillna(0.0)
     else:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import pandas as pd
 
 from invoice_price_checker.models import MatchConfig
@@ -14,17 +15,25 @@ INTERNAL_OUTPUT_COLUMNS = [
     "invoice_description",
     "invoice_unit_price",
     "adjusted_unit_price",
-    "comparison_unit_price",
-    "current_price",
+    "invoice_package_quantity",
+    "invoice_package_unit",
+    "invoice_conversion_factor",
+    "fact_unit_price",
+    "standard_cost",
     "price_difference",
     "price_change_pct",
+    "current_price",
+    "supplier_unit_name",
+    "supplier_price_difference",
+    "supplier_price_change_pct",
+    "supplier_unit_mismatch",
+    "supplier_unit_mismatch_reason",
     "prix_de_vente",
     "price_changed",
     "remise_temp",
     "change_blocked",
     "abnormal_change",
     "block_reason",
-    "supplier_unit_ratio",
     "remise_detail",
     "tax_rate",
     "margin_category",
@@ -42,17 +51,25 @@ OUTPUT_COLUMN_RENAMES = {
     "supplier_article_code": "Article_ID_Fournisseur",
     "database_description": "DB_Designation",
     "invoice_description": "Fact_Designation",
-    "current_price": "DB_Prix_Net",
-    "comparison_unit_price": "Fact_PU_unitaire",
+    "standard_cost": "DB_Cout",
+    "current_price": "DB_Prix_Fournisseur",
+    "supplier_unit_name": "DB_Unite",
+    "supplier_price_difference": "Ecart_Prix_Fournisseur",
+    "supplier_price_change_pct": "Ecart_Prix_Fournisseur_percent",
+    "supplier_unit_mismatch": "prix_fournisseur_unite_a_verifier",
+    "supplier_unit_mismatch_reason": "raison_unite_prix_fournisseur",
     "price_difference": "Ecart_Prix",
     "price_change_pct": "Ecart_Prix_percent",
+    "fact_unit_price": "Fact_PU_unitaire",
+    "invoice_package_quantity": "Fact_Conditionnement",
+    "invoice_package_unit": "Fact_unite",
+    "invoice_conversion_factor": "Fact_conversion",
     "price_changed": "PU_Modif",
     "change_blocked": "Blocage_Modif",
     "abnormal_change": "Ecart_Prix_Anormal",
     "block_reason": "Raison_du_Blocage",
     "invoice_unit_price": "Fact_PU_Net",
     "adjusted_unit_price": "Fact_PU_Net_GZ",
-    "supplier_unit_ratio": "DB_Fournisseur_Unit_Ratio",
     "remise_detail": "Detail_Remise",
     "tax_rate": "TVA",
     "margin_category": "Taux_de_Marque",
@@ -63,6 +80,9 @@ OUTPUT_COLUMN_RENAMES = {
 }
 
 OUTPUT_COLUMNS = [OUTPUT_COLUMN_RENAMES.get(column, column) for column in INTERNAL_OUTPUT_COLUMNS]
+OUTPUT_COLUMNS = [
+    column for column in OUTPUT_COLUMNS if column not in {"Article_Ref_EAN", "ID_Fournisseur"}
+] + ["Article_Ref_EAN", "ID_Fournisseur"]
 
 
 
@@ -87,6 +107,7 @@ def compare_invoice_to_database(
     result = _flag_description_matches_for_manual_review(result)
     result = _flag_duplicate_invoice_lines(result)
     result = result[INTERNAL_OUTPUT_COLUMNS].rename(columns=OUTPUT_COLUMN_RENAMES)
+    result = result[OUTPUT_COLUMNS]
     return _round_output_numbers(result)
 
 
@@ -120,9 +141,18 @@ def _round_output_numbers(result: pd.DataFrame) -> pd.DataFrame:
     rounded = result.copy()
     if "Ecart_Prix" in rounded:
         rounded["Ecart_Prix"] = pd.to_numeric(rounded["Ecart_Prix"], errors="coerce").round(3)
+    if "Ecart_Prix_Fournisseur" in rounded:
+        rounded["Ecart_Prix_Fournisseur"] = (
+            pd.to_numeric(rounded["Ecart_Prix_Fournisseur"], errors="coerce").round(3)
+        )
     if "Ecart_Prix_percent" in rounded:
         rounded["Ecart_Prix_percent"] = (
             pd.to_numeric(rounded["Ecart_Prix_percent"], errors="coerce")
+            .map(_format_percent)
+        )
+    if "Ecart_Prix_Fournisseur_percent" in rounded:
+        rounded["Ecart_Prix_Fournisseur_percent"] = (
+            pd.to_numeric(rounded["Ecart_Prix_Fournisseur_percent"], errors="coerce")
             .map(_format_percent)
         )
     return rounded
@@ -131,7 +161,7 @@ def _round_output_numbers(result: pd.DataFrame) -> pd.DataFrame:
 def _format_percent(value: float) -> str | None:
     if pd.isna(value):
         return None
-    return f"{value:.1%}"
+    return f"{value:.2%}"
 
 
 def _prepare_invoice_lines(invoice_lines: pd.DataFrame) -> pd.DataFrame:
@@ -146,6 +176,17 @@ def _prepare_invoice_lines(invoice_lines: pd.DataFrame) -> pd.DataFrame:
     if "adjusted_unit_price" not in lines:
         lines["adjusted_unit_price"] = lines["unit_price"]
     lines["adjusted_unit_price"] = pd.to_numeric(lines["adjusted_unit_price"], errors="coerce")
+    if "invoice_package_kg" not in lines:
+        lines["invoice_package_kg"] = None
+    lines["invoice_package_kg"] = pd.to_numeric(lines["invoice_package_kg"], errors="coerce")
+    if "invoice_package_quantity" not in lines:
+        lines["invoice_package_quantity"] = lines["invoice_package_kg"]
+    lines["invoice_package_quantity"] = pd.to_numeric(lines["invoice_package_quantity"], errors="coerce").fillna(1.0)
+    if "invoice_package_unit" not in lines:
+        lines["invoice_package_unit"] = lines["invoice_package_kg"].map(
+            lambda value: "kg" if pd.notna(value) else None
+        )
+    lines["invoice_package_unit"] = lines["invoice_package_unit"].fillna("U")
     return lines
 
 
@@ -179,36 +220,68 @@ def _match_line(
         return _unmatched_row(line)
 
     product = match.iloc[0]
-    current_price = product["current_price"]
+    current_price = _number_or_none(product.get("current_price"))
+    current_cost = _number_or_none(product.get("standard_cost"))
     invoice_price = line["adjusted_unit_price"]
     supplier_unit_ratio = _line_or_product_unit_ratio(line, product)
-    supplier_unit_ratio = _conditional_unit_ratio_override(
-        line,
-        supplier_unit_ratio,
-        invoice_price,
-        current_price,
-        config,
+    package_quantity = _positive_number_or_none(line.get("invoice_package_quantity"))
+    package_unit = _normalize_invoice_unit(line.get("invoice_package_unit"))
+    conversion_factor = 1.0
+    if package_unit == "U":
+        supplier_unit_ratio = _conditional_unit_ratio_override(
+            line,
+            supplier_unit_ratio,
+            invoice_price,
+            current_cost if current_cost is not None else 0.0,
+            config,
+        )
+        fact_unit_price = invoice_price * supplier_unit_ratio
+    else:
+        if package_unit == "L":
+            conversion_factor = _invoice_liter_to_kg_factor(product.get("supplier_unit_name")) or 1.0
+        fact_unit_price = invoice_price / package_quantity / conversion_factor
+    difference = fact_unit_price - current_cost if current_cost is not None else None
+    pct = difference / current_cost if difference is not None and current_cost else None
+    supplier_price_difference = (
+        invoice_price - current_price if current_price is not None else None
     )
-    comparison_price = invoice_price * supplier_unit_ratio
-    difference = comparison_price - current_price
-    pct = difference / current_price if current_price else None
+    supplier_price_pct = (
+        supplier_price_difference / current_price
+        if supplier_price_difference is not None and current_price
+        else None
+    )
+    supplier_unit_mismatch = _supplier_price_unit_mismatch(
+        invoice_price,
+        fact_unit_price,
+        current_price,
+        supplier_unit_ratio,
+    )
+    supplier_unit_mismatch_reason = (
+        "Prix fournisseur Odoo et prix facture semblent utiliser des unités différentes."
+        if supplier_unit_mismatch
+        else ""
+    )
     q_discount = _numeric_or_zero(line.get("q_discount"))
     p_discount = _numeric_or_zero(line.get("p_discount"))
     e_discount = _numeric_or_zero(line.get("e_discount"))
     remise_temp = int(_numeric_or_zero(line.get("remise_temp")) or bool(q_discount or p_discount or e_discount))
     remise_detail = line.get("remise_detail") or _remise_detail(q_discount, p_discount, e_discount)
-    change_blocked = bool(difference < 0 and remise_temp)
+    change_blocked = bool(
+        current_cost is None or (difference is not None and difference < 0 and remise_temp)
+    )
     price_changed = bool(
-        not change_blocked
+        current_cost is not None
+        and not change_blocked
         and (difference < config.borne_inf or difference > config.borne_sup)
     )
     abnormal_change = bool(
-        pct is not None
+        current_cost is not None
+        and pct is not None
         and abs(pct) > config.abnormal_ratio
         and (difference < config.borne_inf or difference > config.borne_sup)
     )
     price_for_sale = sale_price(
-        comparison_price,
+        fact_unit_price,
         product.get("tax_rate"),
         product.get("margin_category"),
         product.get("margin_markup"),
@@ -221,10 +294,19 @@ def _match_line(
         "invoice_description": line["description"],
         "database_description": product["description"],
         "current_price": current_price,
+        "standard_cost": product.get("standard_cost"),
         "invoice_unit_price": line["unit_price"],
         "adjusted_unit_price": invoice_price,
+        "fact_unit_price": fact_unit_price,
+        "invoice_package_quantity": package_quantity,
+        "invoice_package_unit": package_unit,
+        "invoice_conversion_factor": conversion_factor,
         "supplier_unit_ratio": supplier_unit_ratio,
-        "comparison_unit_price": comparison_price,
+        "supplier_unit_name": product.get("supplier_unit_name"),
+        "supplier_price_difference": supplier_price_difference,
+        "supplier_price_change_pct": supplier_price_pct,
+        "supplier_unit_mismatch": supplier_unit_mismatch,
+        "supplier_unit_mismatch_reason": supplier_unit_mismatch_reason,
         "price_difference": difference,
         "price_change_pct": pct,
         "tax_rate": _numeric_or_zero(product.get("tax_rate")),
@@ -244,7 +326,11 @@ def _match_line(
         "price_changed": price_changed,
         "abnormal_change": abnormal_change,
         "change_blocked": change_blocked,
-        "block_reason": _block_reason(change_blocked, abnormal_change, config),
+        "block_reason": (
+            "cout_odoo_manquant"
+            if current_cost is None
+            else _block_reason(change_blocked, abnormal_change, config)
+        ),
     }
 
 
@@ -256,10 +342,23 @@ def _unmatched_row(line: pd.Series) -> dict[str, object]:
         "invoice_description": line["description"],
         "database_description": None,
         "current_price": None,
+        "standard_cost": None,
         "invoice_unit_price": line["unit_price"],
         "adjusted_unit_price": line.get("adjusted_unit_price", line["unit_price"]),
+        "fact_unit_price": (
+            line.get("adjusted_unit_price", line["unit_price"])
+            / (_positive_number_or_none(line.get("invoice_package_quantity")) or _positive_number_or_none(line.get("invoice_package_kg")) or 1.0)
+        ),
+        "invoice_package_kg": _positive_number_or_none(line.get("invoice_package_kg")),
+        "invoice_package_quantity": _positive_number_or_none(line.get("invoice_package_quantity")) or _positive_number_or_none(line.get("invoice_package_kg")) or 1.0,
+        "invoice_package_unit": _normalize_invoice_unit(line.get("invoice_package_unit")) or "U",
+        "invoice_conversion_factor": 1.0,
         "supplier_unit_ratio": None,
-        "comparison_unit_price": None,
+        "supplier_unit_name": None,
+        "supplier_price_difference": None,
+        "supplier_price_change_pct": None,
+        "supplier_unit_mismatch": False,
+        "supplier_unit_mismatch_reason": "",
         "price_difference": None,
         "price_change_pct": None,
         "tax_rate": None,
@@ -363,6 +462,72 @@ def _numeric_or_zero(value: object) -> float:
         return float(value)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _number_or_none(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if pd.isna(number) else number
+
+
+def _positive_number_or_none(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(number) or number <= 0:
+        return None
+    return number
+
+
+def _normalize_invoice_unit(value: object) -> str | None:
+    if value is None or pd.isna(value):
+        return None
+    normalized = str(value).strip().casefold()
+    if normalized in {"kg", "kgs", "kilogramme", "kilogrammes"}:
+        return "kg"
+    if normalized in {"l", "litre", "litres"}:
+        return "L"
+    return str(value).strip()
+
+
+def _invoice_liter_to_kg_factor(supplier_unit_name: object) -> float | None:
+    if supplier_unit_name is None or pd.isna(supplier_unit_name):
+        return None
+    text = str(supplier_unit_name).casefold().replace(",", ".")
+    volume_match = re.search(r"(\d+(?:\.\d+)?)\s*l(?:itre|itres)?\b", text)
+    weight_match = re.search(r"(\d+(?:\.\d+)?)\s*kg(?:s)?\b", text)
+    if not volume_match or not weight_match:
+        return None
+    volume = float(volume_match.group(1))
+    weight = float(weight_match.group(1))
+    if volume <= 0 or weight <= 0:
+        return None
+    return weight / volume
+
+
+def _supplier_price_unit_mismatch(
+    invoice_supplier_price: float,
+    invoice_cost: float,
+    current_supplier_price: float | None,
+    supplier_unit_ratio: float,
+) -> bool:
+    if (
+        current_supplier_price is None
+        or current_supplier_price <= 0
+        or supplier_unit_ratio <= 0
+        or abs(supplier_unit_ratio - 1.0) < 0.01
+    ):
+        return False
+    direct_difference = _relative_difference(invoice_supplier_price, current_supplier_price)
+    converted_difference = _relative_difference(invoice_cost, current_supplier_price)
+    return direct_difference > 0.30 and converted_difference <= 0.05
+
+
+def _relative_difference(left: float, right: float) -> float:
+    return abs(left - right) / max(abs(left), abs(right), 1e-9)
 
 
 def _remise_detail(q_discount: float, p_discount: float, e_discount: float) -> str:

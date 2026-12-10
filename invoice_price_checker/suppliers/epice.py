@@ -82,9 +82,13 @@ class EpiceParser(SupplierInvoiceParser):
             return {}
 
         is_free = bool(unit_price == 0 or amount == 0 or "offert" in description.casefold())
+        package_quantity, package_unit = self._package_measure(description)
         return {
             "supplier_article_code": reference,
             "description": description,
+            "invoice_package_quantity": package_quantity,
+            "invoice_package_unit": package_unit,
+            "invoice_package_kg": package_quantity if package_unit == "kg" else None,
             "quantity": quantity,
             "unit_price": unit_price,
             "adjusted_unit_price": unit_price,
@@ -96,6 +100,19 @@ class EpiceParser(SupplierInvoiceParser):
             "vat_code": vat_code,
             "page": page_index,
         }
+
+    def _package_measure(self, description: str) -> tuple[float | None, str | None]:
+        matches = re.findall(
+            r"(\d+(?:[.,]\d+)?)\s*(kgs?|kilogrammes?|l|litres?)\b",
+            description,
+            re.IGNORECASE,
+        )
+        if not matches:
+            return None, None
+        quantity = parse_decimal(matches[-1][0])
+        unit_text = matches[-1][1].casefold()
+        unit = "kg" if unit_text.startswith(("kg", "kilo")) else "L"
+        return quantity, unit
 
     def _reference_from_items(self, items: list[tuple]) -> str | None:
         first = items[0][4].strip() if items else ""

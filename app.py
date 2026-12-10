@@ -26,12 +26,25 @@ from invoice_price_checker.text import extract_pdf_text
 
 
 APP_VERSION = "2026-05-20-1"
+SUPPLIER_UNIT_HIGHLIGHT_COLUMNS = {
+    "Fact_PU_Net_GZ",
+    "Fact_PU_unitaire",
+    "Fact_Conditionnement",
+    "Fact_unite",
+    "Fact_conversion",
+    "DB_Prix_Fournisseur",
+    "DB_Unite",
+}
 
 st.set_page_config(page_title="Invoice Price Checker", layout="wide")
 
 
 def _download_csv(df: pd.DataFrame) -> bytes:
-    return df.to_csv(index=False).encode("utf-8")
+    export = df.copy()
+    for column in export.select_dtypes(include="number").columns:
+        if not any(token in column.casefold() for token in ("id", "code", "ref", "ean")):
+            export[column] = export[column].round(2)
+    return export.to_csv(index=False).encode("utf-8")
 
 
 def _download_excel(df: pd.DataFrame, sheet_name: str = "price_changes") -> bytes:
@@ -55,7 +68,49 @@ def _download_workbook(sheets: dict[str, pd.DataFrame]) -> bytes:
         for name, sheet in sheets.items():
             sheet.to_excel(writer, index=False, sheet_name=name[:31])
         _format_workbook(writer)
+        _highlight_supplier_unit_rows(writer)
     return buffer.getvalue()
+
+
+def _highlight_supplier_unit_rows(writer: pd.ExcelWriter) -> None:
+    from openpyxl.styles import PatternFill
+
+    fill = PatternFill(fill_type="solid", fgColor="FFF2CC")
+    for ws in writer.book.worksheets:
+        if ws.title != "all_invoice_lines":
+            continue
+        headers = {cell.value: cell.column for cell in ws[1]}
+        flag_column = headers.get("prix_fournisseur_unite_a_verifier")
+        if flag_column is None:
+            continue
+        highlight_columns = [
+            headers[column]
+            for column in SUPPLIER_UNIT_HIGHLIGHT_COLUMNS
+            if column in headers
+        ]
+        for row_idx in range(2, ws.max_row + 1):
+            if ws.cell(row_idx, flag_column).value:
+                for column_idx in highlight_columns:
+                    ws.cell(row_idx, column_idx).fill = fill
+
+
+def _format_table(df: pd.DataFrame, highlight_supplier_units: bool = True):
+    def row_styles(row: pd.Series) -> list[str]:
+        value = row.get("prix_fournisseur_unite_a_verifier", False)
+        flagged = bool(value) if pd.notna(value) else False
+        return [
+            "background-color: #fff2cc"
+            if highlight_supplier_units and flagged and column in SUPPLIER_UNIT_HIGHLIGHT_COLUMNS
+            else ""
+            for column in row.index
+        ]
+
+    formats = {
+        column: "{:.2f}"
+        for column in df.select_dtypes(include="number").columns
+        if not any(token in column.casefold() for token in ("id", "code", "ref", "ean"))
+    }
+    return df.style.format(formats, na_rep="").apply(row_styles, axis=1)
 
 
 def _git_commit_short() -> str | None:
@@ -77,22 +132,28 @@ def _calculation_notes() -> pd.DataFrame:
     return pd.DataFrame(
         [
             {"column": "Article_ID_Fournisseur", "calculation": "Supplier article reference used as the primary matching key."},
-            {"column": "Article_Ref_EAN", "calculation": "Article reference from the database."},
-            {"column": "ID_Fournisseur", "calculation": "Supplier ID from the database."},
             {"column": "Fact_Designation", "calculation": "Product designation read from the invoice."},
             {"column": "Fact_PU_Net", "calculation": "Net supplier unit price read from the invoice before fuel surcharge."},
             {"column": "Fact_PU_Net_GZ", "calculation": "Fact_PU_Net * (1 + GAZOLE / 100). Equal to Fact_PU_Net when there is no GAZOLE surcharge."},
-            {"column": "Fact_PU_unitaire", "calculation": "Fact_PU_Net_GZ * DB_Fournisseur_Unit_Ratio. This is the invoice price converted to the database unit."},
-            {"column": "DB_Prix_Net", "calculation": "Current net purchase price from the database."},
-            {"column": "Ecart_Prix", "calculation": "Fact_PU_unitaire - DB_Prix_Net."},
-            {"column": "Ecart_Prix_percent", "calculation": "Ecart_Prix / DB_Prix_Net."},
+            {"column": "Fact_Conditionnement", "calculation": "Package quantity read from the invoice description, for example 10 in BIB 10L."},
+            {"column": "Fact_unite", "calculation": "Package unit read from the invoice description, for example kg or L; U means one invoice unit when no package measure is given."},
+            {"column": "Fact_conversion", "calculation": "Conversion factor from the invoice unit to kg: 1 for kg or U; for L, kg per L derived from the matched Odoo supplier unit name when it explicitly gives both L and kg."},
+            {"column": "Fact_PU_unitaire", "calculation": "For a parsed kg or L package: Fact_PU_Net_GZ / Fact_Conditionnement / Fact_conversion. For U: Fact_PU_Net_GZ multiplied by the Odoo supplier unit ratio, retained internally and omitted from the table."},
+            {"column": "DB_Cout", "calculation": "Current Odoo product cost (standard_price), exposed for comparison with the invoice cost and current Odoo sale price."},
+            {"column": "DB_Prix_Fournisseur", "calculation": "Current supplier price from Odoo supplier information."},
+            {"column": "DB_Unite", "calculation": "Supplier unit display name from Odoo; its explicit volume and mass figures can provide Fact_conversion."},
+            {"column": "Ecart_Prix", "calculation": "Fact_PU_unitaire - DB_Cout; this is the comparison used to decide price changes."},
+            {"column": "Ecart_Prix_percent", "calculation": "Ecart_Prix / DB_Cout."},
+            {"column": "Ecart_Prix_Fournisseur", "calculation": "Fact_PU_Net_GZ - DB_Prix_Fournisseur; shown as a separate supplier-price check."},
+            {"column": "Ecart_Prix_Fournisseur_percent", "calculation": "Ecart_Prix_Fournisseur / DB_Prix_Fournisseur."},
+            {"column": "prix_fournisseur_unite_a_verifier", "calculation": "TRUE when the raw supplier prices differ materially but the ratio-converted invoice cost closely matches DB_Prix_Fournisseur."},
+            {"column": "raison_unite_prix_fournisseur", "calculation": "Explanation shown when the supplier-price unit may not match the invoice unit."},
             {"column": "prix_de_vente", "calculation": "Fact_PU_unitaire * (1 + margin_rate / 100) * (1 + TVA / 100), plus consigne when applicable."},
             {"column": "PU_Modif", "calculation": "TRUE when Ecart_Prix < borne_inf or Ecart_Prix > borne_sup, unless the modification is blocked."},
             {"column": "remise_temp", "calculation": "Generic temporary-discount flag. For RELAIS VERT: 1 when Q*, P, or E is non-zero; G is not included."},
             {"column": "Blocage_Modif", "calculation": "TRUE when a price decrease is blocked because remise_temp = 1."},
             {"column": "Ecart_Prix_Anormal", "calculation": "TRUE when abs(Ecart_Prix_percent) > abnormal_ratio and the price is changed, or when an invoice line must be reviewed manually, for example a duplicate supplier reference."},
-            {"column": "Raison_du_Blocage", "calculation": "Reason explaining why a modification was blocked or requires manual review, when applicable. ligne_dupliquee_facture means the same supplier reference appears more than once on the invoice; only the first occurrence is used for automatic update. remise_non_appliquee means a price decrease was blocked because a temporary discount is present. ecart de prix > xx% means the price change exceeds the abnormal ratio. reference differente a verifier means the invoice line matched by product designation, not supplier reference."},
-            {"column": "DB_Fournisseur_Unit_Ratio", "calculation": "Conversion ratio from the supplier invoice unit to the database article unit."},
+            {"column": "Raison_du_Blocage", "calculation": "Reason explaining why a modification was blocked or requires manual review, when applicable. cout_odoo_manquant means the Odoo cost is missing. ligne_dupliquee_facture means the same supplier reference appears more than once on the invoice; only the first occurrence is used for automatic update. remise_non_appliquee means a price decrease was blocked because a temporary discount is present. ecart de prix > xx% means the cost change exceeds the abnormal ratio. reference differente a verifier means the invoice line matched by product designation, not supplier reference."},
             {"column": "Detail_Remise", "calculation": "Human-readable source of remise_temp, for example Q*=12 or E=4."},
             {"column": "TVA", "calculation": "Sales tax rate from the database, used to compute prix_de_vente."},
             {"column": "Taux_de_Marque", "calculation": "Margin category from the database, used to compute prix_de_vente."},
@@ -108,17 +169,22 @@ def _calculation_notes() -> pd.DataFrame:
 
 def _format_workbook(writer: pd.ExcelWriter) -> None:
     numeric_formats = {
-        "DB_Prix_Net": "0.000",
-        "Fact_PU_Net": "0.000",
-        "Fact_PU_Net_GZ": "0.000",
-        "DB_Fournisseur_Unit_Ratio": "0.000000000000",
-        "Fact_PU_unitaire": "0.000",
-        "Ecart_Prix": "0.000",
-        "Ecart_Prix_percent": "0.000%",
-        "TVA": "0.000",
+        "DB_Cout": "0.00",
+        "DB_Prix_Fournisseur": "0.00",
+        "Fact_PU_Net": "0.00",
+        "Fact_PU_Net_GZ": "0.00",
+        "Fact_PU_unitaire": "0.00",
+        "Fact_Conditionnement": "0.00",
+        "Fact_conversion": "0.00",
+        "Ecart_Prix": "0.00",
+        "Ecart_Prix_Fournisseur": "0.00",
+        "Ecart_Prix_percent": "0.00%",
+        "Ecart_Prix_Fournisseur_percent": "0.00%",
+        "TVA": "0.00",
+        "Taux_de_Marque_Markup": "0.00",
         "prix_de_vente": "0.00",
-        "Coût": "0.000",
-        "Fournisseurs/Prix": "0.000",
+        "Coût": "0.00",
+        "Fournisseurs/Prix": "0.00",
         "Prix de vente": "0.00",
     }
     for ws in writer.book.worksheets:
@@ -289,7 +355,7 @@ def _render_odoo_update_controls(odoo_update_rows: pd.DataFrame, invoice_stem: s
                     f"Dry run finished: {summary.success} ready, "
                     f"{summary.warnings} warning, {summary.errors} error."
                 )
-                st.dataframe(summary.results, use_container_width=True, hide_index=True)
+                st.dataframe(_format_table(summary.results), use_container_width=True, hide_index=True)
                 st.download_button(
                     "Download Odoo dry run report CSV",
                     data=_download_csv(summary.results),
@@ -307,7 +373,7 @@ def _render_odoo_update_controls(odoo_update_rows: pd.DataFrame, invoice_stem: s
             f"Last Odoo dry run report: {stored_preflight.success} ready, "
             f"{stored_preflight.warnings} warning, {stored_preflight.errors} error."
         )
-        st.dataframe(stored_preflight.results, use_container_width=True, hide_index=True)
+        st.dataframe(_format_table(stored_preflight.results), use_container_width=True, hide_index=True)
         st.download_button(
             "Download last Odoo dry run report CSV",
             data=_download_csv(stored_preflight.results),
@@ -329,7 +395,7 @@ def _render_odoo_update_controls(odoo_update_rows: pd.DataFrame, invoice_stem: s
                 f"Update finished: {summary.success} success, "
                 f"{summary.warnings} warning, {summary.errors} error."
             )
-            st.dataframe(summary.results, use_container_width=True, hide_index=True)
+            st.dataframe(_format_table(summary.results), use_container_width=True, hide_index=True)
             st.download_button(
                 "Download Odoo update report CSV",
                 data=_download_csv(summary.results),
@@ -347,7 +413,7 @@ def _render_odoo_update_controls(odoo_update_rows: pd.DataFrame, invoice_stem: s
             f"Last Odoo update report: {stored_summary.success} success, "
             f"{stored_summary.warnings} warning, {stored_summary.errors} error."
         )
-        st.dataframe(stored_summary.results, use_container_width=True, hide_index=True)
+        st.dataframe(_format_table(stored_summary.results), use_container_width=True, hide_index=True)
         st.download_button(
             "Download last Odoo update report CSV",
             data=_download_csv(stored_summary.results),
@@ -624,7 +690,7 @@ if parser.supplier_code == "329":
 
     st.subheader("Contrôle de la facture Agidra")
     st.dataframe(
-        validation_df.style.apply(style_validation_row, axis=1),
+        validation_df.style.apply(style_validation_row, axis=1).format(precision=2, na_rep=""),
         use_container_width=True,
         hide_index=True,
     )
@@ -657,7 +723,7 @@ invoice_stem = _invoice_stem(invoice_file)
 changed = result[result["PU_Modif"]].copy()
 odoo_update_rows = prepare_odoo_update_rows(changed)
 
-summary_cols = st.columns(7)
+summary_cols = st.columns(8)
 summary_cols[0].metric("Invoice lines", len(invoice.lines))
 summary_cols[1].metric("Matched", int(result["Match_Fact_DB"].sum()))
 summary_cols[2].metric("Price changes", int(result["PU_Modif"].sum()))
@@ -665,6 +731,10 @@ summary_cols[3].metric("Odoo changes", len(odoo_update_rows))
 summary_cols[4].metric("Unmatched", int((~result["Match_Fact_DB"]).sum()))
 summary_cols[5].metric("Abnormal", int(result["Ecart_Prix_Anormal"].sum()))
 summary_cols[6].metric("Blocked", int(result["Blocage_Modif"].sum()))
+summary_cols[7].metric(
+    "Mismatch",
+    int(result["prix_fournisseur_unite_a_verifier"].fillna(False).sum()),
+)
 
 st.subheader("Invoice Metadata")
 metadata_df = pd.DataFrame(
@@ -679,14 +749,16 @@ st.dataframe(metadata_df, use_container_width=True, hide_index=True)
 unmatched = result[~result["Match_Fact_DB"]].copy()
 abnormal = result[result["Ecart_Prix_Anormal"]].copy()
 blocked = result[result["Blocage_Modif"]].copy()
+supplier_unit_review = result[result["prix_fournisseur_unite_a_verifier"].fillna(False)].copy()
 if "Raison_du_Blocage" in blocked.columns:
     blocked = blocked[["Raison_du_Blocage", *[column for column in blocked.columns if column != "Raison_du_Blocage"]]]
 workbook_sheets = {
     "price_changes": changed,
     "unmatched": unmatched,
     "abnormal_changes": abnormal,
+    "supplier_price_mismatch": supplier_unit_review,
     "blocked_or_manual_review": blocked,
-    "all_checked": result,
+    "all_invoice_lines": result,
     "odoo_update_review": odoo_update_rows,
 }
 
@@ -702,25 +774,26 @@ if workbook_data := st.session_state.get(f"review_workbook_{invoice_stem}"):
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
-tab_all, tab_changed, tab_unmatched, tab_abnormal, tab_blocked, tab_update = st.tabs(
+tab_all, tab_changed, tab_unmatched, tab_abnormal, tab_supplier_unit_review, tab_blocked, tab_update = st.tabs(
     [
         "All invoice lines",
         "Changed prices",
         "Unmatched",
         "Abnormal",
+        "Mismatch supplier price",
         "Blocked / manual review",
         "Odoo update",
     ]
 )
 
 with tab_all:
-    st.dataframe(result, use_container_width=True, hide_index=True)
+    st.dataframe(_format_table(result), use_container_width=True, hide_index=True)
 
 with tab_changed:
     if changed.empty:
         st.success("No price changes found.")
     else:
-        st.dataframe(changed, use_container_width=True, hide_index=True)
+        st.dataframe(_format_table(changed), use_container_width=True, hide_index=True)
         col_csv, col_xlsx = st.columns(2)
         col_csv.download_button(
             "Download changed prices CSV",
@@ -741,7 +814,7 @@ with tab_unmatched:
         st.success("All invoice lines matched a database article.")
     else:
         st.warning("Review unmatched lines before uploading price changes.")
-        st.dataframe(unmatched, use_container_width=True, hide_index=True)
+        st.dataframe(_format_table(unmatched), use_container_width=True, hide_index=True)
         st.download_button(
             "Download unmatched CSV",
             data=_download_csv(unmatched),
@@ -757,11 +830,31 @@ with tab_abnormal:
             f"Ces articles notes ont change de plus de {abnormal_ratio:.0%} en prix "
             "ou bien ont d'autres problemes notes dans Raison_du_Blocage."
         )
-        st.dataframe(abnormal, use_container_width=True, hide_index=True)
+        st.dataframe(_format_table(abnormal), use_container_width=True, hide_index=True)
         st.download_button(
             "Download abnormal changes CSV",
             data=_download_csv(abnormal),
             file_name="abnormal_price_changes.csv",
+            mime="text/csv",
+        )
+
+with tab_supplier_unit_review:
+    if supplier_unit_review.empty:
+        st.success("No supplier price unit mismatches detected.")
+    else:
+        st.warning(
+            "Ces lignes sont comparées au coût Odoo, mais leur prix fournisseur Odoo "
+            "ne sera pas mis à jour automatiquement car DB_Prix_Fournisseur et DB_Unite sont incohérents."
+        )
+        st.dataframe(
+            _format_table(supplier_unit_review, highlight_supplier_units=False),
+            use_container_width=True,
+            hide_index=True,
+        )
+        st.download_button(
+            "Download supplier price mismatches CSV",
+            data=_download_csv(supplier_unit_review),
+            file_name="supplier_price_mismatch.csv",
             mime="text/csv",
         )
 
@@ -770,7 +863,7 @@ with tab_blocked:
         st.success("No blocked or manually flagged rows found.")
     else:
         st.warning("These rows are not applied automatically. Check Raison_du_Blocage before updating Odoo.")
-        st.dataframe(blocked, use_container_width=True, hide_index=True)
+        st.dataframe(_format_table(blocked), use_container_width=True, hide_index=True)
         st.download_button(
             "Download blocked/manual review CSV",
             data=_download_csv(blocked),
@@ -784,7 +877,7 @@ with tab_update:
         st.info("No eligible changed-price rows to update in Odoo.")
     else:
         st.warning("Review these rows carefully before updating Odoo. Only eligible changed prices are listed here.")
-        st.dataframe(odoo_update_rows, use_container_width=True, hide_index=True)
+        st.dataframe(_format_table(odoo_update_rows), use_container_width=True, hide_index=True)
         col_csv, col_xlsx = st.columns(2)
         col_csv.download_button(
             "Download Odoo update CSV",

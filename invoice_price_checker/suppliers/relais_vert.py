@@ -122,6 +122,7 @@ class RelaisVertParser(SupplierInvoiceParser):
         description = " ".join(item[4] for item in items if 85 <= item[0] <= 255)
         if "GAZOLE" in description.upper():
             return {}
+        package_quantity, package_unit = self._package_measure(description)
         unit_price = self._number_in_band(items, 480, 512)
         gross_price = self._number_in_band(items, 390, 420)
         q_discount = self._number_in_band(items, 420, 435) or 0.0
@@ -148,6 +149,9 @@ class RelaisVertParser(SupplierInvoiceParser):
             "quantity": quantity,
             "unit_price": unit_price,
             "adjusted_unit_price": adjusted_price,
+            "invoice_package_quantity": package_quantity,
+            "invoice_package_unit": package_unit,
+            "invoice_package_kg": package_quantity if package_unit == "kg" else None,
             "currency": "EUR",
             "q_discount": q_discount,
             "g_discount": g_discount,
@@ -161,6 +165,17 @@ class RelaisVertParser(SupplierInvoiceParser):
             "line_amount": amount,
             "page": page_index,
         }
+
+    def _package_measure(self, description: str) -> tuple[float | None, str | None]:
+        match = re.search(
+            r"(\d+(?:[.,]\d+)?)\s*(?:kgs?|kilogrammes?)\b",
+            description,
+            re.IGNORECASE,
+        )
+        if not match:
+            return None, None
+        quantity = parse_decimal(match.group(1))
+        return (quantity, "kg") if quantity is not None and quantity > 0 else (None, None)
 
     def _reference_from_words(self, words: list[tuple]) -> str | None:
         candidates = [word[4] for word in words]

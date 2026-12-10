@@ -48,16 +48,23 @@ def prepare_odoo_update_rows(changed_rows: pd.DataFrame) -> pd.DataFrame:
         & (changed_rows["Blocage_Modif"] == False)
     ].copy()
 
+    supplier_price_updates = eligible["Fact_PU_Net_GZ"].copy()
+    unit_review = eligible.get(
+        "prix_fournisseur_unite_a_verifier",
+        pd.Series(False, index=eligible.index),
+    ).fillna(False).astype(bool)
+    supplier_price_updates.loc[unit_review] = pd.NA
+
     update_rows = pd.DataFrame(
         {
             "id": eligible.get("Article_Ref_EAN"),
             "Fournisseurs/ID": eligible.get("ID_Fournisseur"),
             "Coût": eligible.get("Fact_PU_unitaire"),
-            "Fournisseurs/Prix": eligible.get("Fact_PU_Net_GZ"),
+            "Fournisseurs/Prix": supplier_price_updates,
             "Prix de vente": eligible.get("prix_de_vente"),
         }
     )
-    update_rows = update_rows.dropna(subset=["id", "Fournisseurs/ID", "Coût", "Fournisseurs/Prix", "Prix de vente"])
+    update_rows = update_rows.dropna(subset=["id", "Fournisseurs/ID", "Coût", "Prix de vente"])
     if update_rows.empty:
         return pd.DataFrame(columns=UPDATE_COLUMNS)
     update_rows = update_rows[update_rows["Prix de vente"].map(_is_number)]
@@ -86,7 +93,7 @@ def dry_run_odoo_price_updates(update_rows: pd.DataFrame, config: OdooConfig) ->
 
         try:
             new_cost = float(row["Coût"])
-            new_supplier_price = float(row["Fournisseurs/Prix"])
+            new_supplier_price = _optional_float(row.get("Fournisseurs/Prix"))
             new_sale_price = float(row["Prix de vente"])
 
             product_rows = Product.read([article_id], ["id", "product_tmpl_id", "standard_price", "list_price"])
@@ -105,8 +112,12 @@ def dry_run_odoo_price_updates(update_rows: pd.DataFrame, config: OdooConfig) ->
                 ["id", "price"],
             )
             if supplier_info:
-                supplier_message = "ready: product and supplier info found"
-                status = "ready"
+                if new_supplier_price is None:
+                    supplier_message = "supplier price update skipped because its unit needs review"
+                    status = "warning"
+                else:
+                    supplier_message = "ready: product and supplier info found"
+                    status = "ready"
                 supplierinfo_id = supplier_info[0].get("id")
                 current_supplier_price = supplier_info[0].get("price")
             else:
@@ -122,7 +133,7 @@ def dry_run_odoo_price_updates(update_rows: pd.DataFrame, config: OdooConfig) ->
                     (
                         f"{supplier_message}; "
                         f"cost {product.get('standard_price')} -> {new_cost}; "
-                        f"supplier_price {current_supplier_price} -> {new_supplier_price}; "
+                        f"supplier_price {current_supplier_price} -> {new_supplier_price if new_supplier_price is not None else 'not updated'}; "
                         f"sale_price {product.get('list_price')} -> {new_sale_price}"
                     ),
                     current_cost=product.get("standard_price"),
@@ -166,7 +177,7 @@ def update_odoo_prices(update_rows: pd.DataFrame, config: OdooConfig) -> UpdateS
 
         try:
             new_cost = float(row["Coût"])
-            new_supplier_price = float(row["Fournisseurs/Prix"])
+            new_supplier_price = _optional_float(row.get("Fournisseurs/Prix"))
             new_sale_price = float(row["Prix de vente"])
 
             product_rows = Product.read([article_id], ["id", "product_tmpl_id"])
@@ -185,7 +196,10 @@ def update_odoo_prices(update_rows: pd.DataFrame, config: OdooConfig) -> UpdateS
 
             supplier_message = "supplier price updated"
             status = "success"
-            if supplier_info:
+            if supplier_info and new_supplier_price is None:
+                supplier_message = "supplier price not updated because its unit needs review"
+                status = "warning"
+            elif supplier_info:
                 SupplierInfo.write([supplier_info[0]["id"]], {"price": new_supplier_price})
             else:
                 supplier_message = "supplier info not found; product prices updated only"
@@ -276,3 +290,12 @@ def _is_number(value: object) -> bool:
         return True
     except (TypeError, ValueError):
         return False
+
+
+def _optional_float(value: object) -> float | None:
+    try:
+        if pd.isna(value):
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
