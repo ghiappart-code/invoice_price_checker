@@ -35,6 +35,12 @@ COLUMN_ALIASES = {
     "fournisseurs/prix": "current_price",
     "fournisseurs/unité_de_mesure/nom_affiché": "supplier_unit_name",
     "fournisseurs/unite_de_mesure/nom_affiche": "supplier_unit_name",
+    "unité_de_mesure_produit_odoo": "product_uom_name",
+    "unite_de_mesure_produit_odoo": "product_uom_name",
+    "unité_d'achat_produit_odoo": "product_purchase_uom_name",
+    "unite_d'achat_produit_odoo": "product_purchase_uom_name",
+    "unité_d’achat_produit_odoo": "product_purchase_uom_name",
+    "unite_d’achat_produit_odoo": "product_purchase_uom_name",
     "fournisseurs/unité_de_mesure/ratio": "supplier_unit_ratio",
     "fournisseurs/unite_de_mesure/ratio": "supplier_unit_ratio",
     "taxes_à_la_vente/montant": "tax_rate",
@@ -88,6 +94,8 @@ def normalize_product_database(df: pd.DataFrame) -> pd.DataFrame:
         "currency",
         "margin_category",
         "supplier_unit_name",
+        "product_uom_name",
+        "product_purchase_uom_name",
     ]:
         if column in df:
             df[column] = df[column].fillna("").astype(str).str.strip()

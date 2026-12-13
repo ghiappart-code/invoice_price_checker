@@ -28,7 +28,8 @@ if str(ROOT) not in sys.path:
 from invoice_price_checker.odoo_articles import config_from_mapping, margin_markup_by_id, supplierinfo_partner_field  # noqa: E402
 
 
-DEFAULT_OUTPUT_PATH = ROOT / "data_files" / "var_articles.data"
+# Keep diagnostic refreshes separate from the database used by the app.
+DEFAULT_OUTPUT_PATH = ROOT / "data_files" / "var_articles_debug.data"
 
 
 def main() -> int:
@@ -48,7 +49,8 @@ def main() -> int:
         return 1
 
     config = config_from_mapping(secrets["odoo"])
-    output_path = Path(secrets["odoo"].get("output_path", DEFAULT_OUTPUT_PATH))
+    # Never overwrite the app's production/local database from this diagnostic script.
+    output_path = DEFAULT_OUTPUT_PATH
 
     print(f"Odoo host: {config.url}:{config.port}")
     print(f"Odoo database: {config.database}")
@@ -84,6 +86,15 @@ def fetch_articles_from_odoo_debug(config) -> pd.DataFrame:
         odoo.login(config.database, config.username, config.password)
 
     Product = odoo.env["product.product"]
+    product_field_names = set(Product.fields_get(["uom_id", "uom_po_id"]))
+    product_uom_fields = [
+        field for field in ["uom_id", "uom_po_id"] if field in product_field_names
+    ]
+    print(
+        "Product unit fields available: "
+        f"uom_id={'yes' if 'uom_id' in product_field_names else 'no'}, "
+        f"uom_po_id={'yes' if 'uom_po_id' in product_field_names else 'no'}"
+    )
     articles_data = search_read_all_debug(
         "product.product active products",
         Product,
@@ -97,11 +108,22 @@ def fetch_articles_from_odoo_debug(config) -> pd.DataFrame:
             "taxes_id",
             "product_tmpl_id",
             "margin_classification_id",
+            *product_uom_fields,
         ],
         batch_size=config.batch_size,
     )
     df_articles = pd.DataFrame(articles_data)
     print(f"DataFrame articles: {len(df_articles)} rows")
+
+    for field, output_column in [
+        ("uom_id", "Unité de mesure produit Odoo"),
+        ("uom_po_id", "Unité d'achat produit Odoo"),
+    ]:
+        if field in df_articles:
+            df_articles[output_column] = df_articles[field].apply(relation_name)
+        else:
+            df_articles[output_column] = None
+    df_articles = df_articles.drop(columns=["uom_id", "uom_po_id"], errors="ignore")
 
     df_articles["template_id"] = df_articles["product_tmpl_id"].apply(relation_id)
     df_articles["categ_id_only"] = df_articles["categ_id"].apply(relation_id)
@@ -262,6 +284,8 @@ def fetch_articles_from_odoo_debug(config) -> pd.DataFrame:
         "Catégorie de marge/Markup",
         "Code Barre",
         "Catégorie d'article/Catégorie mère/Nom",
+        "Unité de mesure produit Odoo",
+        "Unité d'achat produit Odoo",
     ]
     return df_final[final_columns]
 

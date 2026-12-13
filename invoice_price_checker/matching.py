@@ -15,9 +15,10 @@ INTERNAL_OUTPUT_COLUMNS = [
     "invoice_description",
     "invoice_unit_price",
     "adjusted_unit_price",
-    "invoice_package_quantity",
-    "invoice_package_unit",
-    "invoice_conversion_factor",
+    "invoice_quantity",
+    "invoice_unit_quantity",
+    "invoice_unit_code",
+    "invoice_density_factor",
     "fact_unit_price",
     "standard_cost",
     "price_difference",
@@ -61,9 +62,10 @@ OUTPUT_COLUMN_RENAMES = {
     "price_difference": "Ecart_Prix",
     "price_change_pct": "Ecart_Prix_percent",
     "fact_unit_price": "Fact_PU_unitaire",
-    "invoice_package_quantity": "Fact_Conditionnement",
-    "invoice_package_unit": "Fact_unite",
-    "invoice_conversion_factor": "Fact_conversion",
+    "invoice_quantity": "Fact_QTE_brut",
+    "invoice_unit_quantity": "Fact_QTE_unit",
+    "invoice_unit_code": "Fact_unite",
+    "invoice_density_factor": "Fact_densité",
     "price_changed": "PU_Modif",
     "change_blocked": "Blocage_Modif",
     "abnormal_change": "Ecart_Prix_Anormal",
@@ -179,13 +181,44 @@ def _prepare_invoice_lines(invoice_lines: pd.DataFrame) -> pd.DataFrame:
     if "invoice_package_kg" not in lines:
         lines["invoice_package_kg"] = None
     lines["invoice_package_kg"] = pd.to_numeric(lines["invoice_package_kg"], errors="coerce")
+    if "invoice_quantity" not in lines:
+        lines["invoice_quantity"] = lines.get("quantity")
+    lines["invoice_quantity"] = pd.to_numeric(lines["invoice_quantity"], errors="coerce")
     if "invoice_package_quantity" not in lines:
         lines["invoice_package_quantity"] = lines["invoice_package_kg"]
-    lines["invoice_package_quantity"] = pd.to_numeric(lines["invoice_package_quantity"], errors="coerce").fillna(1.0)
+    lines["invoice_package_quantity"] = pd.to_numeric(lines["invoice_package_quantity"], errors="coerce")
     if "invoice_package_unit" not in lines:
-        lines["invoice_package_unit"] = lines["invoice_package_kg"].map(
-            lambda value: "kg" if pd.notna(value) else None
+        lines["invoice_package_unit"] = None
+    if "conditionnement" not in lines:
+        lines["conditionnement"] = ""
+    for idx, line in lines.iterrows():
+        package_quantity = _positive_number_or_none(line.get("invoice_package_quantity"))
+        package_unit = _normalize_invoice_unit(line.get("invoice_package_unit"))
+        parsed_quantity, parsed_unit = _package_measure_from_text(
+            " ".join(
+                str(value)
+                for value in (line.get("description"), line.get("conditionnement"))
+                if value is not None and not pd.isna(value)
+            )
         )
+        if package_quantity is None or package_unit is None or (
+            package_unit == "kg" and parsed_unit == "L"
+        ):
+            if parsed_quantity is not None:
+                package_quantity = parsed_quantity
+            if parsed_unit is not None:
+                package_unit = parsed_unit
+            if package_quantity is not None:
+                lines.at[idx, "invoice_package_quantity"] = package_quantity
+            if package_unit is not None:
+                lines.at[idx, "invoice_package_unit"] = package_unit
+    if "invoice_adjustment_quantity" not in lines:
+        lines["invoice_adjustment_quantity"] = lines["invoice_package_quantity"]
+    lines["invoice_adjustment_quantity"] = pd.to_numeric(
+        lines["invoice_adjustment_quantity"], errors="coerce"
+    ).fillna(1.0)
+    if "invoice_unit_code" not in lines:
+        lines["invoice_unit_code"] = lines.get("unit")
     lines["invoice_package_unit"] = lines["invoice_package_unit"].fillna("U")
     return lines
 
@@ -224,22 +257,15 @@ def _match_line(
     current_cost = _number_or_none(product.get("standard_cost"))
     invoice_price = line["adjusted_unit_price"]
     supplier_unit_ratio = _line_or_product_unit_ratio(line, product)
-    package_quantity = _positive_number_or_none(line.get("invoice_package_quantity"))
-    package_unit = _normalize_invoice_unit(line.get("invoice_package_unit"))
-    conversion_factor = 1.0
-    if package_unit == "U":
-        supplier_unit_ratio = _conditional_unit_ratio_override(
-            line,
-            supplier_unit_ratio,
-            invoice_price,
-            current_cost if current_cost is not None else 0.0,
-            config,
-        )
-        fact_unit_price = invoice_price * supplier_unit_ratio
-    else:
-        if package_unit == "L":
-            conversion_factor = _invoice_liter_to_kg_factor(product.get("supplier_unit_name")) or 1.0
-        fact_unit_price = invoice_price / package_quantity / conversion_factor
+    invoice_unit_code = line.get("invoice_unit_code")
+    if invoice_unit_code is None or pd.isna(invoice_unit_code):
+        invoice_unit_code = line.get("invoice_package_unit") or "U"
+    invoice_unit_quantity, density_factor, conversion_review = _fact_unit_conversion(
+        line,
+        product,
+        supplier_unit_ratio,
+    )
+    fact_unit_price = invoice_price / invoice_unit_quantity / density_factor
     difference = fact_unit_price - current_cost if current_cost is not None else None
     pct = difference / current_cost if difference is not None and current_cost else None
     supplier_price_difference = (
@@ -267,7 +293,9 @@ def _match_line(
     remise_temp = int(_numeric_or_zero(line.get("remise_temp")) or bool(q_discount or p_discount or e_discount))
     remise_detail = line.get("remise_detail") or _remise_detail(q_discount, p_discount, e_discount)
     change_blocked = bool(
-        current_cost is None or (difference is not None and difference < 0 and remise_temp)
+        current_cost is None
+        or conversion_review
+        or (difference is not None and difference < 0 and remise_temp)
     )
     price_changed = bool(
         current_cost is not None
@@ -275,10 +303,13 @@ def _match_line(
         and (difference < config.borne_inf or difference > config.borne_sup)
     )
     abnormal_change = bool(
-        current_cost is not None
-        and pct is not None
-        and abs(pct) > config.abnormal_ratio
-        and (difference < config.borne_inf or difference > config.borne_sup)
+        conversion_review
+        or (
+            current_cost is not None
+            and pct is not None
+            and abs(pct) > config.abnormal_ratio
+            and (difference < config.borne_inf or difference > config.borne_sup)
+        )
     )
     price_for_sale = sale_price(
         fact_unit_price,
@@ -297,10 +328,11 @@ def _match_line(
         "standard_cost": product.get("standard_cost"),
         "invoice_unit_price": line["unit_price"],
         "adjusted_unit_price": invoice_price,
+        "invoice_quantity": line.get("invoice_quantity"),
+        "invoice_unit_quantity": invoice_unit_quantity,
+        "invoice_unit_code": invoice_unit_code,
         "fact_unit_price": fact_unit_price,
-        "invoice_package_quantity": package_quantity,
-        "invoice_package_unit": package_unit,
-        "invoice_conversion_factor": conversion_factor,
+        "invoice_density_factor": density_factor,
         "supplier_unit_ratio": supplier_unit_ratio,
         "supplier_unit_name": product.get("supplier_unit_name"),
         "supplier_price_difference": supplier_price_difference,
@@ -327,14 +359,152 @@ def _match_line(
         "abnormal_change": abnormal_change,
         "change_blocked": change_blocked,
         "block_reason": (
-            "cout_odoo_manquant"
+            "conversion_unite_a_verifier"
+            if conversion_review
+            else "cout_odoo_manquant"
             if current_cost is None
             else _block_reason(change_blocked, abnormal_change, config)
         ),
     }
 
 
+def _fact_unit_conversion(
+    line: pd.Series,
+    product: pd.Series,
+    supplier_unit_ratio: float,
+) -> tuple[float, float, bool]:
+    """Return package quantity, L-to-kg density, and whether review is needed."""
+    product_unit = product.get("product_uom_name")
+    supplier_unit = product.get("supplier_unit_name")
+    purchase_unit = product.get("product_purchase_uom_name")
+    target_family = _unit_family(product_unit, other_as_unit=True)
+    invoice_family = _unit_family(line.get("invoice_unit_code"))
+    package_quantity = _positive_number_or_none(line.get("invoice_package_quantity"))
+    package_unit = _unit_family(line.get("invoice_package_unit"))
+    supplier_unit_text = " ".join(
+        str(value)
+        for value in (supplier_unit, purchase_unit)
+        if value is not None and not pd.isna(value)
+    )
+    supplier_density = _invoice_liter_to_kg_factor(supplier_unit_text)
+    supplier_volume, supplier_mass = _volume_mass_from_text(supplier_unit_text)
+    ratio = _positive_number_or_none(product.get("supplier_unit_ratio")) or supplier_unit_ratio or 1.0
+    quantity = 1.0
+    density = 1.0
+    review = False
+
+    # Older local exports do not contain the product's stock unit. Preserve
+    # their existing behavior until the database is refreshed from Odoo.
+    if target_family == "unknown":
+        raw_package_unit = _normalize_invoice_unit(line.get("invoice_package_unit"))
+        if raw_package_unit in {None, "U"}:
+            quantity = 1.0 / ratio if ratio > 0 else 1.0
+        else:
+            quantity = (
+                _positive_number_or_none(line.get("invoice_adjustment_quantity"))
+                or package_quantity
+                or _positive_number_or_none(line.get("invoice_package_kg"))
+                or 1.0
+            )
+        if raw_package_unit == "L":
+            density = supplier_density or 1.0
+        return quantity, density, False
+
+    if target_family == invoice_family:
+        return 1.0, 1.0, False
+
+    if target_family == "kg":
+        if _unit_family(supplier_unit) == "kg":
+            return 1.0, 1.0, False
+
+        if invoice_family == "L":
+            density = supplier_density or 1.0
+            review = supplier_density is None
+            return 1.0, density, review
+
+        if package_unit == "kg" and package_quantity is not None:
+            quantity = package_quantity
+            if (
+                invoice_family not in {"unit", "package"}
+                and _line_total_confirms_quantity_price(line, package_quantity)
+            ):
+                quantity = 1.0
+            return quantity, 1.0, False
+
+        if package_unit == "L" and package_quantity is not None:
+            density = supplier_density or 1.0
+            review = supplier_density is None
+            if (
+                invoice_family == "unknown"
+                and _line_total_confirms_quantity_price(line, package_quantity)
+            ):
+                return 1.0, density, review
+            return package_quantity, density, review
+
+        if supplier_density is not None and supplier_volume and supplier_mass:
+            # A package sold as PCE/COL contains the full volume stated in its
+            # supplier unit; density converts that volume to the product's kg.
+            if (
+                invoice_family == "unknown"
+                and _line_total_confirms_quantity_price(line, supplier_volume)
+            ):
+                return 1.0, supplier_density, False
+            return supplier_volume, supplier_density, False
+
+        supplier_mass_only = _mass_from_text(supplier_unit_text)
+        if supplier_mass_only is not None:
+            if (
+                invoice_family == "unknown"
+                and _line_total_confirms_quantity_price(line, supplier_mass_only)
+            ):
+                return 1.0, 1.0, False
+            return supplier_mass_only, 1.0, False
+
+        if ratio < 0.999:
+            return 1.0 / ratio, 1.0, False
+
+        # A kg-valued product priced by a piece/colis needs a known content
+        # quantity; otherwise it must not be updated from an unnormalized PU.
+        review = invoice_family in {"unit", "package", "unknown"}
+        return 1.0, 1.0, review
+
+    if target_family == "L":
+        if package_unit == "L" and package_quantity is not None:
+            return package_quantity, 1.0, False
+        if supplier_volume is not None and ratio < 0.999 and invoice_family in {"unit", "package"}:
+            return supplier_volume, 1.0, False
+        return 1.0, 1.0, False
+
+    # Count-based Odoo units (piece, bottle, bunch, etc.). A PCE is already
+    # one product unit; a COL uses the reliable Odoo unit ratio when present.
+    if invoice_family == "package" and ratio < 0.999:
+        return 1.0 / ratio, 1.0, False
+    if invoice_family == "unknown" and ratio < 0.999:
+        return 1.0 / ratio, 1.0, False
+    return 1.0, 1.0, False
+
+
+def _line_total_confirms_quantity_price(line: pd.Series, expected_quantity: float) -> bool:
+    quantity = _positive_number_or_none(line.get("invoice_quantity"))
+    unit_price = _positive_number_or_none(line.get("unit_price"))
+    amount = _number_or_none(line.get("line_amount"))
+    if quantity is None or unit_price is None or amount is None:
+        return False
+    package_count = quantity / expected_quantity if expected_quantity else 0
+    quantity_matches = (
+        package_count >= 1
+        and abs(package_count - round(package_count)) <= max(0.01, package_count * 0.005)
+    )
+    total_matches = abs(quantity * unit_price - amount) < 0.03
+    return quantity_matches and total_matches
+
+
 def _unmatched_row(line: pd.Series) -> dict[str, object]:
+    invoice_unit_code = line.get("invoice_unit_code")
+    if invoice_unit_code is None or pd.isna(invoice_unit_code):
+        invoice_unit_code = line.get("invoice_package_unit")
+        if invoice_unit_code is None or pd.isna(invoice_unit_code):
+            invoice_unit_code = "U"
     return {
         "article_code": None,
         "supplier_code": None,
@@ -345,14 +515,16 @@ def _unmatched_row(line: pd.Series) -> dict[str, object]:
         "standard_cost": None,
         "invoice_unit_price": line["unit_price"],
         "adjusted_unit_price": line.get("adjusted_unit_price", line["unit_price"]),
+        "invoice_quantity": line.get("invoice_quantity"),
+        "invoice_unit_quantity": _positive_number_or_none(
+            line.get("invoice_adjustment_quantity")
+        ) or _positive_number_or_none(line.get("invoice_package_quantity")) or 1.0,
+        "invoice_unit_code": invoice_unit_code,
         "fact_unit_price": (
             line.get("adjusted_unit_price", line["unit_price"])
-            / (_positive_number_or_none(line.get("invoice_package_quantity")) or _positive_number_or_none(line.get("invoice_package_kg")) or 1.0)
+            / (_positive_number_or_none(line.get("invoice_adjustment_quantity")) or _positive_number_or_none(line.get("invoice_package_quantity")) or _positive_number_or_none(line.get("invoice_package_kg")) or 1.0)
         ),
-        "invoice_package_kg": _positive_number_or_none(line.get("invoice_package_kg")),
-        "invoice_package_quantity": _positive_number_or_none(line.get("invoice_package_quantity")) or _positive_number_or_none(line.get("invoice_package_kg")) or 1.0,
-        "invoice_package_unit": _normalize_invoice_unit(line.get("invoice_package_unit")) or "U",
-        "invoice_conversion_factor": 1.0,
+        "invoice_density_factor": 1.0,
         "supplier_unit_ratio": None,
         "supplier_unit_name": None,
         "supplier_price_difference": None,
@@ -394,46 +566,6 @@ def _line_or_product_unit_ratio(line: pd.Series, product: pd.Series) -> float:
         except (TypeError, ValueError):
             pass
     return _numeric_or_zero(product.get("supplier_unit_ratio")) or 1.0
-
-
-def _conditional_unit_ratio_override(
-    line: pd.Series,
-    base_ratio: float,
-    invoice_price: float,
-    current_price: float,
-    config: MatchConfig,
-) -> float:
-    override = line.get("supplier_unit_ratio_override_when_abnormal")
-    if override is None or pd.isna(override):
-        return base_ratio
-    try:
-        override_ratio = float(override)
-    except (TypeError, ValueError):
-        return base_ratio
-
-    base_difference = invoice_price * base_ratio - current_price
-    override_difference = invoice_price * override_ratio - current_price
-    if _is_abnormal_price_change(base_difference, current_price, config) and not _is_abnormal_price_change(
-        override_difference,
-        current_price,
-        config,
-    ):
-        return override_ratio
-    return base_ratio
-
-
-def _is_abnormal_price_change(
-    difference: float,
-    current_price: float,
-    config: MatchConfig,
-) -> bool:
-    if not current_price:
-        return False
-    pct = difference / current_price
-    return bool(
-        abs(pct) > config.abnormal_ratio
-        and (difference < config.borne_inf or difference > config.borne_sup)
-    )
 
 
 def _strip_numeric_leading_zero_key(value: object) -> str:
@@ -493,11 +625,70 @@ def _normalize_invoice_unit(value: object) -> str | None:
     return str(value).strip()
 
 
+def _unit_family(value: object, other_as_unit: bool = False) -> str:
+    if value is None or pd.isna(value):
+        return "unknown"
+    normalized = normalize_key(value)
+    if normalized in {"kg", "kgs", "kilogramme", "kilogrammes"}:
+        return "kg"
+    if normalized in {"l", "litre", "litres", "liter", "liters"}:
+        return "L"
+    if normalized in {"pce", "piece", "pieces", "unite", "unites", "unit", "units"}:
+        return "unit"
+    if normalized in {"col", "colis", "carton", "cartons", "ctn", "case", "cases", "pack", "paquet"}:
+        return "package"
+    # In particular, do not interpret KGV as KG: its meaning is not verified.
+    if other_as_unit and normalized:
+        return "unit"
+    return "unknown"
+
+
+def _package_measure_from_text(text: object) -> tuple[float | None, str | None]:
+    if text is None or pd.isna(text):
+        return None, None
+    matches = re.findall(
+        r"(?<![\d/])(\d+(?:[.,]\d+)?)\s*(kgs?|kilogrammes?|litres?|liters?|l)\b",
+        str(text),
+        re.IGNORECASE,
+    )
+    # Prefer package volume when the label also gives its kg equivalent
+    # (for example 3L / 4.146kg); the latter is represented by density.
+    volume_matches = [
+        match for match in matches if not match[1].casefold().startswith(("kg", "kilo"))
+    ]
+    for quantity_text, unit_text in volume_matches or matches:
+        quantity = _number_or_none(str(quantity_text).replace(",", "."))
+        if quantity is None or quantity <= 0:
+            continue
+        unit = "kg" if unit_text.casefold().startswith(("kg", "kilo")) else "L"
+        return quantity, unit
+    return None, None
+
+
+def _volume_mass_from_text(text: object) -> tuple[float | None, float | None]:
+    if text is None or pd.isna(text):
+        return None, None
+    normalized = str(text).casefold().replace(",", ".")
+    volume_match = re.search(r"(\d+(?:\.\d+)?)\s*l(?:itre|itres|iter|iters)?\b", normalized)
+    mass_match = re.search(r"(\d+(?:\.\d+)?)\s*kg(?:s)?\b", normalized)
+    volume = float(volume_match.group(1)) if volume_match else None
+    mass = float(mass_match.group(1)) if mass_match else None
+    return volume, mass
+
+
+def _mass_from_text(text: object) -> float | None:
+    if text is None or pd.isna(text):
+        return None
+    normalized = str(text).casefold().replace(",", ".")
+    match = re.search(r"(?<![\d/])(\d+(?:\.\d+)?)\s*kg(?:s)?\b", normalized)
+    return float(match.group(1)) if match else None
+
+
 def _invoice_liter_to_kg_factor(supplier_unit_name: object) -> float | None:
     if supplier_unit_name is None or pd.isna(supplier_unit_name):
         return None
     text = str(supplier_unit_name).casefold().replace(",", ".")
-    volume_match = re.search(r"(\d+(?:\.\d+)?)\s*l(?:itre|itres)?\b", text)
+    volume_match = re.search(r"(\d+(?:\.\d+)?)\s*l(?:itre|itres|iter|iters)?\b", text)
     weight_match = re.search(r"(\d+(?:\.\d+)?)\s*kg(?:s)?\b", text)
     if not volume_match or not weight_match:
         return None

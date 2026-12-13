@@ -67,7 +67,7 @@ class RelaisVertParser(SupplierInvoiceParser):
             if not 38 <= x0 <= 80:
                 continue
             reference = self._reference_from_words([word])
-            if reference is not None:
+            if reference is not None and self._has_product_columns(word, words):
                 starts.append((y0, reference))
 
         starts.sort(key=lambda item: item[0])
@@ -83,6 +83,14 @@ class RelaisVertParser(SupplierInvoiceParser):
             if row:
                 product_rows.append(row)
         return product_rows
+
+    def _has_product_columns(self, reference_word: tuple, words: list[tuple]) -> bool:
+        """Reject reference-like values without matching product row data."""
+        row_y = reference_word[1]
+        same_row = [word for word in words if abs(word[1] - row_y) <= 3]
+        has_designation = any(85 <= word[0] <= 255 for word in same_row)
+        has_other_column = any(255 < word[0] <= 542 for word in same_row)
+        return has_designation and has_other_column
 
     def _product_area_start_y(self, words: list[tuple]) -> float:
         """Find this page's product area from its table header when available."""
@@ -123,6 +131,7 @@ class RelaisVertParser(SupplierInvoiceParser):
         if "GAZOLE" in description.upper():
             return {}
         package_quantity, package_unit = self._package_measure(description)
+        unit_code = self._text_in_band(items, 255, 280)
         unit_price = self._number_in_band(items, 480, 512)
         gross_price = self._number_in_band(items, 390, 420)
         q_discount = self._number_in_band(items, 420, 435) or 0.0
@@ -131,6 +140,21 @@ class RelaisVertParser(SupplierInvoiceParser):
         e_discount = self._number_in_band(items, 463, 477) or 0.0
         quantity = self._number_in_band(items, 360, 382)
         amount = self._number_in_band(items, 515, 542)
+        adjustment_quantity = package_quantity or 1.0
+        if (
+            package_unit == "kg"
+            and (unit_code or "").strip().upper() not in {"PCE", "COL", "COLIS", "CARTON"}
+            and quantity is not None
+            and package_quantity is not None
+            and unit_price is not None
+            and amount is not None
+            and abs(quantity - package_quantity) <= max(0.03, package_quantity * 0.005)
+            and abs(quantity * unit_price - amount) < 0.03
+        ):
+            # The invoice quantity/weight and line total show that PU Net is
+            # already priced per kg; keep the package weight as raw quantity,
+            # but do not divide the unit price by it again.
+            adjustment_quantity = 1.0
 
         adjusted_price = unit_price * (1 + fuel_pct / 100) if unit_price is not None else None
         remise_temp = int(bool(q_discount or p_discount or e_discount))
@@ -147,6 +171,9 @@ class RelaisVertParser(SupplierInvoiceParser):
             "supplier_article_code": reference,
             "description": description,
             "quantity": quantity,
+            "invoice_quantity": quantity,
+            "invoice_adjustment_quantity": adjustment_quantity,
+            "invoice_unit_code": unit_code,
             "unit_price": unit_price,
             "adjusted_unit_price": adjusted_price,
             "invoice_package_quantity": package_quantity,
@@ -168,7 +195,7 @@ class RelaisVertParser(SupplierInvoiceParser):
 
     def _package_measure(self, description: str) -> tuple[float | None, str | None]:
         match = re.search(
-            r"(\d+(?:[.,]\d+)?)\s*(?:kgs?|kilogrammes?)\b",
+            r"(?<![\d/])(\d+(?:[.,]\d+)?)\s*(?:kgs?|kilogrammes?)\b",
             description,
             re.IGNORECASE,
         )
@@ -176,6 +203,14 @@ class RelaisVertParser(SupplierInvoiceParser):
             return None, None
         quantity = parse_decimal(match.group(1))
         return (quantity, "kg") if quantity is not None and quantity > 0 else (None, None)
+
+    def _text_in_band(self, items: list[tuple], x_min: float, x_max: float) -> str | None:
+        values = [
+            item[4].strip()
+            for item in items
+            if x_min <= item[0] <= x_max and item[4].strip()
+        ]
+        return values[0] if values else None
 
     def _reference_from_words(self, words: list[tuple]) -> str | None:
         candidates = [word[4] for word in words]
@@ -185,7 +220,7 @@ class RelaisVertParser(SupplierInvoiceParser):
                 continue
             if cleaned.isdigit() and len(cleaned) == 13:
                 continue
-            if re.fullmatch(r"[A-Z0-9]{4,6}", cleaned):
+            if re.fullmatch(r"[A-Z0-9]{3,6}", cleaned):
                 return cleaned
         return None
 

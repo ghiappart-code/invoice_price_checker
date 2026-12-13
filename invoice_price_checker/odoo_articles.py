@@ -109,10 +109,17 @@ def fetch_articles_from_odoo(config: OdooConfig) -> pd.DataFrame:
             "taxes_id",
             "product_tmpl_id",
             "margin_classification_id",
+            "uom_id",
+            "uom_po_id",
         ],
         batch_size=config.batch_size,
     )
     df_articles = pd.DataFrame(articles_data)
+
+    # Keep product stock and purchase units distinct from supplierinfo.product_uom.
+    df_articles["product_uom_name"] = df_articles["uom_id"].apply(_relation_name)
+    df_articles["product_purchase_uom_name"] = df_articles["uom_po_id"].apply(_relation_name)
+    df_articles = df_articles.drop(columns=["uom_id", "uom_po_id"])
 
     df_articles["template_id"] = df_articles["product_tmpl_id"].apply(_relation_id)
     df_articles["categ_id_only"] = df_articles["categ_id"].apply(_relation_id)
@@ -238,6 +245,8 @@ def fetch_articles_from_odoo(config: OdooConfig) -> pd.DataFrame:
         "marge_markup": "Catégorie de marge/Markup",
         "barcode": "Code Barre",
         "categorie_mere": "Catégorie d'article/Catégorie mère/Nom",
+        "product_uom_name": "Unité de mesure produit Odoo",
+        "product_purchase_uom_name": "Unité d'achat produit Odoo",
     }
     df_final = df_final.rename(columns=column_mapping)
     return df_final[[col for col in column_mapping.values()]]

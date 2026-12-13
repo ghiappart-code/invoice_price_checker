@@ -1,6 +1,6 @@
 # Changements récents — Invoice Price Checker
 
-Dernière mise à jour : 10 décembre 2026
+Dernière mise à jour : 13 décembre 2026
 
 Ce document récapitule les règles de calcul, de contrôle et d'affichage ajoutées ou modifiées dans l'application.
 
@@ -10,11 +10,14 @@ Ce document récapitule les règles de calcul, de contrôle et d'affichage ajout
 
 - Si la facture indique un conditionnement en kg, le prix net facture, supplément gazole compris, est divisé par le poids indiqué sur la facture.
 - Si elle indique un conditionnement en litres, le prix est divisé par le volume facture et par le facteur litres-vers-kg. Ce facteur peut être lu dans le libellé d'unité Odoo lorsqu'il indique explicitement les deux masses/volumes, par exemple `Bidon de 10L (9kg pour l'huile)`.
-- Si la facture ne donne pas de conditionnement exploitable (`Fact_unite = U`), le calcul utilise encore le ratio d'unité fournisseur Odoo. Ce ratio est conservé en interne, mais n'est plus affiché comme colonne.
+- `Fact_QTE_brut` conserve la quantité lue sur la ligne de facture. `Fact_QTE_unit` indique le contenu de l'unité tarifée par le fournisseur (par exemple 5 kg par sac, 3 L par bidon ou 12 unités par carton).
+- Si la facture ne donne pas de mesure de conditionnement exploitable, le ratio d'unité fournisseur Odoo peut fournir le nombre d'unités contenues dans le colis, à condition que l'unité facturée corresponde à ce conditionnement.
 
-Pour les factures RELAIS VERT, le parseur extrait maintenant les conditionnements explicites en kg présents dans la désignation. Les poids comme `(5KG)` et `(3KG)` remplissent `Fact_Conditionnement` et `Fact_unite` à partir de la facture.
+Pour les factures RELAIS VERT, le parseur lit aussi la colonne `U.V.`. Il conserve la quantité `Qté/Poids` dans `Fact_QTE_brut`, et utilise le total de ligne pour éviter de diviser une seconde fois un PU Net déjà exprimé au kilo. Les conditionnements explicites tels que `(5KG)` restent utilisables lorsque le prix est au colis. Les mentions de plage de poids comme `(12/25KG)` ne sont pas interprétées comme un conditionnement.
 
-`Fact_Conditionnement` et `Fact_conversion` ont des rôles distincts : le premier est la quantité de conditionnement, la seconde est le facteur de conversion d'unité, notamment litres vers kg.
+Le prix unitaire suit `Fact_PU_Net_GZ / Fact_QTE_unit / Fact_densité`. `Fact_QTE_unit` est la quantité de contenu dans l'unité au PU facture (par exemple 3 L par bidon ou 5 kg par sac). `Fact_densité` est le facteur physique litres vers kg, dérivé de l'information d'unité fournisseur Odoo uniquement lorsque l'unité de référence du produit est le kg. L'unité de mesure produit Odoo (`uom_id`) et l'unité d'achat produit (`uom_po_id`) sont exportées séparément des informations d'unité et de prix fournisseur.
+
+La comparaison des prix fournisseur reste un contrôle distinct. Elle sert à détecter une incohérence entre `DB_Prix_Fournisseur` et son unité fournisseur; le coût de facture destiné à la mise à jour est comparé à `DB_Cout` après normalisation dans l'unité de référence du produit.
 
 ## Détection d'un changement de prix
 
