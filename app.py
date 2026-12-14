@@ -427,6 +427,12 @@ def _render_odoo_update_controls(odoo_update_rows: pd.DataFrame, invoice_stem: s
 
 
 with st.sidebar:
+    st.link_button(
+        "Guide d’utilisation et description des colonnes",
+        "https://adherents.demainsupermarche.org/index.php/apps/collectives/p/knNb6i9RzRTbps3/Commission-Suivi-Eco-14/Rapprochement-Mise-a-jour-des-Factures-837071",
+        type="primary",
+        use_container_width=True,
+    )
     st.header("Paramètres")
     st.caption(f"Version application : {APP_VERSION}")
     if commit := _git_commit_short():
